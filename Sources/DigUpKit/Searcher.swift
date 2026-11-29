@@ -246,6 +246,81 @@ public final class Searcher {
         return hits
     }
 
+
+    /// The user's named group is a hard candidate filter. For a video, rank
+    /// only visual segments near an observed face, not unrelated audio or scenes.
+    /// This establishes co-occurrence, not who performed an action.
+    public func searchPeople(_ query: PeopleQuery, queryVector: [Float]?, kinds: Set<FileKind>?,
+                             limit: Int) throws -> [SearchHit] {
+        guard !query.ids.isEmpty, try PeopleStore.hasTable(store.db, "people_faces") else { return [] }
+        let needsScene = !query.scene.isEmpty
+        guard !needsScene || queryVector?.count == Vectors.dimension else { return [] }
+        let placeholders = query.ids.map { _ in "?" }.joined(separator: ",")
+        var candidates: [Int64: [Double]] = [:]
+        try store.db.query("""
+            SELECT DISTINCT p.file,p.time FROM people_faces p
+            JOIN people_groups g ON g.id=p.group_id
+            \(PeopleStore.currentJoin)
+            WHERE g.status='named' AND g.id IN (\(placeholders))
+            ORDER BY p.file,p.time
+            """, query.ids.map { .int($0) }) { row in
+            candidates[row.int(0), default: []].append(row.isNull(1) ? -1 : row.double(1))
+        }
+        var results: [SearchHit] = []
+        let terms = Set(query.scene.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init))
+        let videoOnly = !terms.isDisjoint(with: ["video","videos","видео","видеоролик"])
+        let imageOnly = !terms.isDisjoint(with: ["photo","photos","фото","фотографии","фотография"])
+        for (file, times) in candidates {
+            var path = "", kind = FileKind.image, modified = 0.0, size: Int64 = 0
+            var info: [String: String] = [:]
+            try store.db.query("SELECT path,kind,mtime,size,info FROM files WHERE id=?", [.int(file)]) {
+                path = $0.text(0) ?? ""
+                kind = FileKind(rawValue: $0.text(1) ?? "") ?? .image
+                modified = $0.double(2); size = $0.int(3)
+                if let bytes = $0.text(4)?.data(using: .utf8) {
+                    info = (try? JSONSerialization.jsonObject(with: bytes) as? [String:String]) ?? [:]
+                }
+            }
+            guard !path.isEmpty, kinds?.contains(kind) ?? true,
+                  !videoOnly || imageOnly || kind == .video,
+                  !imageOnly || videoOnly || kind != .video else { continue }
+            var best: (id: Int64, kind: SegmentKind, loc: Double?, cosine: Double)?
+            if let vector = queryVector, needsScene {
+                try store.db.query("""
+                    SELECT id,kind,loc,vec FROM segments
+                    WHERE file=? AND modality='image' AND vec IS NOT NULL AND kind IN ('image','frame')
+                    """, [.int(file)]) { row in
+                    let loc = row.isNull(2) ? nil : row.double(2)
+                    if kind == .video {
+                        guard let loc, times.contains(where: { $0 >= 0 && abs($0-loc) <= 3.0 }) else { return }
+                    }
+                    guard let blob = row.blob(3), blob.count == vector.count * 2 else { return }
+                    let cosine: Double = blob.withUnsafeBytes { bytes in
+                        var dot: Float = 0
+                        for i in vector.indices {
+                            let bits = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: 2*i, as: UInt16.self))
+                            dot += vector[i] * Float(Float16(bitPattern: bits))
+                        }
+                        return Double(dot)
+                    }
+                    guard cosine.isFinite, cosine > (best?.cosine ?? -.infinity) else { return }
+                    best = (row.int(0), SegmentKind(rawValue: row.text(1) ?? "") ?? .image, loc, cosine)
+                }
+                if best == nil { continue }
+            }
+            let timestamp = best?.loc ?? times.first(where: { $0 >= 0 })
+            results.append(SearchHit(path: path, kind: kind, score: best.map { max(0.01, 1+$0.cosine) } ?? 1,
+                z: nil, cosine: best?.cosine, keywordRank: nil, segment: best?.kind ?? (kind == .video ? .frame : .image),
+                segmentID: best?.id ?? 0, loc: timestamp, locEnd: nil, excerpt: nil, modified: modified, size: size,
+                info: info.merging(["people_match": needsScene ? "scene" : "identity"]) { _, new in new }, focus: nil))
+        }
+        return Array(results.sorted {
+            if $0.score != $1.score { return $0.score > $1.score }
+            if $0.modified != $1.modified { return $0.modified > $1.modified }
+            return $0.path < $1.path
+        }.prefix(limit))
+    }
+
     /// Code: the stretch to point at, and the line in it to open at. A name looked up points at the stretch that
     /// defines it, when one does (not the ones that call it). Otherwise the line is the first with the query's words,
     /// when they matched in this stretch; a match by meaning alone opens at the stretch's first line.

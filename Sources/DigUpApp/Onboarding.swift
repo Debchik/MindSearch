@@ -60,7 +60,7 @@ final class OnboardingController: NSObject, NSWindowDelegate {
 @Observable
 final class OnboardingState {
     enum Step: Int, CaseIterable {
-        case welcome, folders, code, shortcut, ready
+        case welcome, people, folders, code, shortcut, ready
     }
 
     private(set) var step = Step.welcome
@@ -74,6 +74,8 @@ final class OnboardingState {
     }
     /// You pressed the hotkey on the shortcut step.
     private(set) var hotkeyWorked = false
+    var peopleEnabled = false
+    var peopleError = ""
     var launchAtLogin: Bool
     var indexOnBattery: Bool
     /// File types to skip as typed ("heic, txt"): applied on Return, and on Continue (a click there doesn't end the
@@ -100,6 +102,7 @@ final class OnboardingState {
                                                                    ? codeCandidates.map(\.path)
                                                                    : settings.codeRoots.map(\.path)),
                                     types: [], code: true)
+        peopleEnabled = PeopleStore.enabled(settings.indexDirectory)
         searchCode = !settings.codeRoots.isEmpty
         launchAtLogin = app.launchesAtLogin || app.suggestsLaunchAtLogin
         indexOnBattery = settings.indexOnBattery
@@ -111,7 +114,10 @@ final class OnboardingState {
 
     /// The steps this Mac gets: code search's only when there's code to offer.
     var steps: [Step] {
-        Step.allCases.filter { $0 != .code || !codeFolders.rows.isEmpty }
+        Step.allCases.filter {
+            ($0 != .code || !codeFolders.rows.isEmpty)
+                && ($0 != .people || PeopleStore.available(model.settings.indexDirectory))
+        }
     }
 
     /// The folders it offers: the usual home folders that exist, or `-onboardingLocations a:b:c` (tests point it at
@@ -137,7 +143,14 @@ final class OnboardingState {
         switch step {
         case .welcome:
             download.start()   // the go-ahead for the one download
-            go(to: .folders)
+            go(to: steps.contains(.people) ? .people : .folders)
+        case .people:
+            do {
+                try PeopleStore.setEnabled(peopleEnabled, directory: model.settings.indexDirectory)
+                app.engine.peoplePreferenceChanged()
+                peopleError = ""
+                go(to: .folders)
+            } catch { peopleError = error.localizedDescription }
         case .folders:
             // Indexing starts now (file names first; meaning once the model is in), while you set up the rest.
             folders.setTypes(skippedTypesText)
@@ -173,6 +186,7 @@ final class OnboardingState {
         if launchAtLogin != app.launchesAtLogin { _ = app.setLaunchAtLogin(launchAtLogin) }
         log("onboarding: done (\(model.settings.roots.count) folders, login item \(launchAtLogin ? "on" : "off"))")
         close()
+        if model.hasFolders { app.showSearchWindow() }
     }
 
     /// The window is closing (Done or its close button).
@@ -224,6 +238,7 @@ struct OnboardingView: View {
             Group {
                 switch state.step {
                 case .welcome: WelcomeStep()
+                case .people: PeopleOnboardingStep(state: state)
                 case .folders: FoldersStep(state: state)
                 case .code: CodeStep(state: state)
                 case .shortcut: ShortcutStep(state: state)
@@ -274,6 +289,7 @@ struct OnboardingView: View {
     private var continueTitle: String {
         switch state.step {
         case .welcome: "Get Started"
+        case .people: "Continue"
         case .folders: state.folders.roots.isEmpty ? "Continue" : "Start Indexing"
         case .code: "Continue"
         case .shortcut: "Continue"
@@ -609,6 +625,34 @@ private struct KeyTip: View {
             Keycaps(caps: caps, size: 11)
                 .frame(width: 66, alignment: .leading)
             Text(text).font(.system(size: 12))
+        }
+    }
+}
+
+private struct PeopleOnboardingStep: View {
+    @Bindable var state: OnboardingState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Label("Find your people", systemImage: "person.2.crop.square.stack")
+                .font(.system(size: 29, weight: .bold))
+            Text("Optional, local face grouping for photos and sampled video frames.")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 14) {
+                Label("1. Add folders. The face pass runs before normal semantic indexing.", systemImage: "folder")
+                Label("2. Similar faces form groups. Give the largest groups a name while the rest of the index builds.", systemImage: "person.2")
+                Label("3. Skip a question, mark a stranger, or correct individual faces in Manage people.", systemImage: "checkmark.bubble")
+                Label("4. Search a name or person:\"Name\" dancing. Video matches show nearby scenes, not proof of who performed an action.", systemImage: "magnifyingglass")
+            }
+            .font(.system(size: 14))
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.045)))
+            Toggle("Enable face grouping on this Mac", isOn: $state.peopleEnabled)
+                .toggleStyle(.switch)
+            Text("Only enable for folders you have permission to process. Face crops and embeddings stay in your local index, including strangers you mark as ignored. No internet identity lookup. You can pause the feature from the home screen.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !state.peopleError.isEmpty { Text(state.peopleError).foregroundStyle(.red) }
         }
     }
 }
