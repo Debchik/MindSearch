@@ -296,6 +296,18 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
+    /// A People preference changed: restart/sync the existing helper, not a new index.
+    func peoplePreferenceChanged() {
+        indexQueue.async { [self] in
+            if helper != nil {
+                restartHelper = true
+                stopHelper()
+            } else {
+                startHelper()
+            }
+        }
+    }
+
     /// The model has finished downloading: index what's waiting, and meaning search may start.
     func modelArrived() {
         update { $0.waitingForModel = false }
@@ -844,8 +856,13 @@ nonisolated final class Engine: @unchecked Sendable {
                     }
                     values = nil
                 }
-                let hits = try? searcher?.search(text, queryVector: values, kinds: kinds, limit: limit,
+                let hits: [SearchHit]?
+                if let people = PeopleQuery.parse(text, directory: indexDirectory) {
+                    hits = try? searcher?.searchPeople(people, queryVector: values, kinds: kinds, limit: limit)
+                } else {
+                    hits = try? searcher?.search(text, queryVector: values, kinds: kinds, limit: limit,
                                                  prefixLast: prefixLast)
+                }
                 // Only files that are searched (`FolderSelection`'s rule, as the crawler walks them) and of types not
                 // skipped: a removed folder's rows (or a newly skipped type's) can outlive it until a helper syncs
                 // (indexing was paused, or the app quit first).
@@ -1000,7 +1017,9 @@ nonisolated final class Engine: @unchecked Sendable {
         }
     }
 
-    private func vector(for text: String, code: Bool) -> QueryVector? {
+    private func vector(for original: String, code: Bool) -> QueryVector? {
+        let text = code ? original : (PeopleQuery.parse(original, directory: indexDirectory)?.scene ?? original)
+        guard !text.isEmpty else { return nil }
         let key = Self.cacheKey(text, code: code)
         if let cached = vectorCache[key] { return cached }
         guard let worker = runningEncoder() else { return nil }

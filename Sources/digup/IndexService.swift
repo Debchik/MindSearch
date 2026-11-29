@@ -104,9 +104,15 @@ final class IndexService: @unchecked Sendable {
         Thread.detachNewThread { [self] in readCommands() }
         var newFiles = Set<Int64>(), newCode = Set<Int64>()
         var codeCounted = code == nil
+        #if os(macOS)
+        var peopleNeeded = true
+        #endif
         while true {
             if lock.withLock({ () -> Bool in defer { syncRequested = false }; return syncRequested }) {
                 sync(main, into: &newFiles)
+                #if os(macOS)
+                peopleNeeded = true
+                #endif
             }
             // The code folders are crawled with the first sync, so their counts show from the start (a big first pass
             // of the main index takes hours); their files are read once the main index has nothing waiting, below.
@@ -117,6 +123,25 @@ final class IndexService: @unchecked Sendable {
                 }
             }
             if lock.withLock({ stopRequested }) { break }
+            #if os(macOS)
+            // Face observations and groups are ready before the slower semantic
+            // pass. This is independent of the EmbeddingGemma download.
+            if peopleNeeded, PeopleStore.enabled(folder) {
+                guard lock.withLock({ backfillAllowed }) else {
+                    emitCounts("waiting", ["for": "power"])
+                    break
+                }
+                let roots = availableRoots(main).map(\.path)
+                let completed = PeoplePass.run(directory: folder, roots: roots) { [self] in
+                    lock.withLock { stopRequested || !backfillAllowed || syncRequested }
+                }
+                if !completed {
+                    if lock.withLock({ stopRequested || !backfillAllowed }) { break }
+                    if lock.withLock({ syncRequested }) { continue }
+                }
+                peopleNeeded = false
+            }
+            #endif
             guard modelReady() else {
                 // Nothing to embed with yet; the app starts another helper once the download is done.
                 emitCounts("waiting", ["for": "model"])

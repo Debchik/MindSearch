@@ -434,7 +434,11 @@ struct SearchWindowView: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if search.query.trimmingCharacters(in: .whitespaces).isEmpty {
-            SearchHome(search: search, model: model, engine: app.engine)
+            if PeopleStore.available(model.settings.indexDirectory) {
+                PeopleHome(app: app, search: search)
+            } else {
+                SearchHome(search: search, model: model, engine: app.engine)
+            }
         } else if let phase = search.codePhase {
             CodeOffOrHint(phase: phase, search: search) { app.chooseCodeFolders() }
         } else if !search.hasResults {
