@@ -184,6 +184,66 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
             }
             if let warning { reply["warning"] = warning }
             return reply
+        case "people_snapshot":
+            let enabled = PeopleStore.enabled(directory)
+            let snapshot = try PeopleStore.snapshot(directory, allowed: peoplePathAllowed, sampleGroups: 0)
+            return ["ok": true, "available": PeopleStore.available(directory), "enabled": enabled,
+                    "phase": snapshot.phase, "done": snapshot.done, "total": snapshot.total,
+                    "errors": snapshot.errors, "message": snapshot.message,
+                    "groups": snapshot.groups.map { group -> [String: Any] in
+                        ["id": group.id, "name": group.name as Any? ?? NSNull(), "status": group.status,
+                         "count": group.count, "files": group.files, "review_after": group.reviewAfter,
+                         "thumbnails": group.thumbnails.map { $0.base64EncodedString() }]
+                    }]
+        case "people_faces":
+            let group = try peopleGroup(request, "group")
+            let offset = max(0, min(request["offset"] as? Int ?? 0, 1000000))
+            let faces = try PeopleStore.faces(directory, group: group, offset: offset, allowed: peoplePathAllowed)
+            return ["ok": true, "faces": faces.map { face -> [String: Any] in
+                ["id": face.id, "path": face.path, "time": face.time as Any? ?? NSNull(),
+                 "thumb": face.thumb.base64EncodedString(), "manual": face.manual]
+            }]
+        case "people_label":
+            let group = try peopleGroup(request, "group")
+            guard let status = request["status"] as? String, ["named", "ignored", "unknown"].contains(status) else {
+                throw CLIError("invalid People status")
+            }
+            let name = (request["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard status != "named" || (!name.isEmpty && name.count <= 128 &&
+                  !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })) else {
+                throw CLIError("enter a valid name (1–128 characters)")
+            }
+            try PeopleStore.label(directory, group: group, name: name, status: status)
+            return ["ok": true]
+        case "people_snooze":
+            try PeopleStore.snooze(directory, group: peopleGroup(request, "group"))
+            return ["ok": true]
+        case "people_move":
+            let group = try peopleGroup(request, "group")
+            guard let faces = request["faces"] as? [Int64], !faces.isEmpty, faces.count <= 60,
+                  try PeopleStore.canEdit(directory, group: group, faces: faces, allowed: peoplePathAllowed) else {
+                throw CLIError("select up to 60 current observations")
+            }
+            let target: Int64? = request["target"] == nil || request["target"] is NSNull ? nil : try peopleGroup(request, "target")
+            guard target != group else { throw CLIError("choose a different group") }
+            try PeopleStore.move(directory, from: group, faces: faces, to: target)
+            return ["ok": true]
+        case "people_merge":
+            let group = try peopleGroup(request, "group")
+            let target = try peopleGroup(request, "target")
+            guard group != target else { throw CLIError("choose a different group") }
+            try PeopleStore.merge(directory, from: group, into: target)
+            return ["ok": true]
+        case "people_enable":
+            guard let on = request["enabled"] as? Bool else { throw CLIError("missing consent setting") }
+            if on {
+                guard PeopleStore.available(directory), !roots.isEmpty else { throw CLIError("select folders and prepare People runtime first") }
+            }
+            try PeopleStore.setEnabled(on, directory: directory)
+            return ["ok": true]
+        case "people_clear":
+            try PeopleStore.clear(directory)
+            return ["ok": true]
         case "embed_ahead":
             let text = request["q"] as? String ?? ""
             let code = request["code"] as? Bool ?? false
@@ -244,6 +304,19 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
         default:
             throw CLIError("unknown op \(op)")
         }
+    }
+
+    private func peoplePathAllowed(_ path: String) -> Bool {
+        FolderSelection.isSearched(path, folders: roots, skipped: skipped)
+            && !types.contains((path as NSString).pathExtension.lowercased())
+    }
+
+    private func peopleGroup(_ request: [String: Any], _ key: String) throws -> Int64 {
+        guard let id = request[key] as? Int64,
+              try PeopleStore.canEdit(directory, group: id, allowed: peoplePathAllowed) else {
+            throw CLIError("People group is not current or is outside selected folders")
+        }
+        return id
     }
 
     private func write(_ fields: [String: Any]) {
