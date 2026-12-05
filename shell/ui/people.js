@@ -33,7 +33,7 @@
   const content = el("div");
   panel.append(el("h2", "People Search"), status, content);
   let snapshot, mode = "game", groupId = null, offset = 0, showStrangers = false;
-  let faces = [], selected = new Set(), draft = "", signature = "", pending = false, busy = false;
+  let faces = [], selected = new Set(), draft = "", signature = "", pending = null, busy = false;
   let answered = 0, reviewed = 0, paused = false;
   const skipped = new Set();
   const nextQuestion = () => snapshot?.groups.find(g =>
@@ -73,21 +73,27 @@
       snapshot?.groups.map(g => [g.id,g.name,g.status,g.count,g.review_after])]);
   }
   async function refresh(force = false) {
-    if (pending || (!panel.isConnected && !force) || (busy && !force)) return;
-    pending = true;
-    try {
+    if (pending) { if (!force) return; await pending; }
+    if ((!panel.isConnected && !force) || (busy && !force)) return;
+    pending = (async () => { try {
       snapshot = await rpc("people_snapshot");
       updateStatus();
       const key = questionKey();
       // Polling must not steal focus or discard an in-progress edit.
       const editing = panel.contains(document.activeElement);
       if (force || (mode !== "editor" && key !== signature && !editing)) {
+        const q = nextQuestion();
+        if (mode === "game" && q && !q.thumbnails?.length) {
+          const reply = await rpc("people_faces", { group: q.id, offset: 0 });
+          q.thumbnails = reply.faces.slice(0, 4).map(f => f.thumb);
+        }
         signature = key;
         render();
       }
     } catch (e) {
       status.textContent = String(e);
-    } finally { pending = false; }
+    } })();
+    try { await pending; } finally { pending = null; }
   }
   async function action(fn) {
     if (busy) return;
@@ -112,7 +118,7 @@
   }
   async function finishQuestion(group, op, extra = {}) {
     await rpc(op, { group: group.id, ...extra });
-    answered++; reviewed += group.count; draft = "";
+    if (op !== "people_snooze") { answered++; reviewed += group.count; } draft = "";
   }
   async function openEditor(id, page = 0) {
     groupId = id; offset = Math.max(0,page);
