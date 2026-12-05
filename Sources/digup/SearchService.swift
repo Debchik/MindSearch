@@ -127,14 +127,18 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
             let text = request["q"] as? String ?? ""
             let code = request["code"] as? Bool ?? false
             let kinds = (request["kinds"] as? [String]).map { Set($0.compactMap(FileKind.init(rawValue:))) }
-            let limit = request["limit"] as? Int ?? 40
+            let limit = max(0, min(request["limit"] as? Int ?? 40, 1000))
             let wantMeaning = request["meaning"] as? Bool ?? true
             let prefixLast = request["prefix_last"] as? Bool ?? false
             let started = Date()
+            // The desktop shell uses this service rather than the native Mac engine.
+            // Identity-only requests do not need a running semantic encoder.
+            let people = code ? nil : PeopleQuery.parse(text, directory: directory)
+            let semanticText = people?.scene ?? text
             var vector: [Float]?
             var warning: String?
-            if wantMeaning, !text.isEmpty {
-                vector = self.vector(for: text, code: code)
+            if wantMeaning, !semanticText.isEmpty {
+                vector = self.vector(for: semanticText, code: code)
                 // Vectors from another model or runtime must never meet: keyword-only then, and say so once.
                 if vector != nil, let indexed = (code ? codeSearcher : searcher)?.vectorSource,
                    let source = encoder?.info.vectorSource, indexed != source {
@@ -154,8 +158,14 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
                         && FileManager.default.fileExists(atPath: $0.path)
                 }
             } else {
-                hits = try searcher.search(text, queryVector: vector, kinds: kinds, limit: limit, prefixLast: prefixLast)
-                    .filter {
+                let candidates: [SearchHit]
+                if let people {
+                    // A scene query must not silently become an identity-only search.
+                    candidates = try searcher.searchPeople(people, queryVector: vector, kinds: kinds, limit: limit)
+                } else {
+                    candidates = try searcher.search(text, queryVector: vector, kinds: kinds, limit: limit, prefixLast: prefixLast)
+                }
+                hits = candidates.filter {
                         FolderSelection.isSearched($0.path, folders: roots, skipped: skipped)
                             && !types.contains(($0.path as NSString).pathExtension.lowercased())
                             && FileManager.default.fileExists(atPath: $0.path)
@@ -166,10 +176,19 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
                 "ms": ["embed": Int(embedded.timeIntervalSince(started) * 1000),
                        "search": Int(Date().timeIntervalSince(embedded) * 1000)],
             ]
+            if let people {
+                reply["people_match"] = people.scene.isEmpty ? "identity" : "scene"
+                if !people.scene.isEmpty && vector == nil {
+                    reply["people_scene_unavailable"] = true
+                }
+            }
             if let warning { reply["warning"] = warning }
             return reply
         case "embed_ahead":
-            _ = vector(for: request["q"] as? String ?? "", code: request["code"] as? Bool ?? false)
+            let text = request["q"] as? String ?? ""
+            let code = request["code"] as? Bool ?? false
+            let semanticText = (code ? nil : PeopleQuery.parse(text, directory: directory))?.scene ?? text
+            if !semanticText.isEmpty { _ = vector(for: semanticText, code: code) }
             return ["ok": true]
         case "text":
             guard let segment = (request["segment"] as? NSNumber)?.int64Value else { throw CLIError("which segment?") }
