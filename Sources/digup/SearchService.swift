@@ -127,14 +127,18 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
             let text = request["q"] as? String ?? ""
             let code = request["code"] as? Bool ?? false
             let kinds = (request["kinds"] as? [String]).map { Set($0.compactMap(FileKind.init(rawValue:))) }
-            let limit = request["limit"] as? Int ?? 40
+            let limit = max(0, min(request["limit"] as? Int ?? 40, 1000))
             let wantMeaning = request["meaning"] as? Bool ?? true
             let prefixLast = request["prefix_last"] as? Bool ?? false
             let started = Date()
+            // The desktop shell uses this service rather than the native Mac engine.
+            // Identity-only requests do not need a running semantic encoder.
+            let people = code ? nil : PeopleQuery.parse(text, directory: directory)
+            let semanticText = people?.scene ?? text
             var vector: [Float]?
             var warning: String?
-            if wantMeaning, !text.isEmpty {
-                vector = self.vector(for: text, code: code)
+            if wantMeaning, !semanticText.isEmpty {
+                vector = self.vector(for: semanticText, code: code)
                 // Vectors from another model or runtime must never meet: keyword-only then, and say so once.
                 if vector != nil, let indexed = (code ? codeSearcher : searcher)?.vectorSource,
                    let source = encoder?.info.vectorSource, indexed != source {
@@ -154,8 +158,14 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
                         && FileManager.default.fileExists(atPath: $0.path)
                 }
             } else {
-                hits = try searcher.search(text, queryVector: vector, kinds: kinds, limit: limit, prefixLast: prefixLast)
-                    .filter {
+                let candidates: [SearchHit]
+                if let people {
+                    // A scene query must not silently become an identity-only search.
+                    candidates = try searcher.searchPeople(people, queryVector: vector, kinds: kinds, limit: limit)
+                } else {
+                    candidates = try searcher.search(text, queryVector: vector, kinds: kinds, limit: limit, prefixLast: prefixLast)
+                }
+                hits = candidates.filter {
                         FolderSelection.isSearched($0.path, folders: roots, skipped: skipped)
                             && !types.contains(($0.path as NSString).pathExtension.lowercased())
                             && FileManager.default.fileExists(atPath: $0.path)
@@ -166,10 +176,79 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
                 "ms": ["embed": Int(embedded.timeIntervalSince(started) * 1000),
                        "search": Int(Date().timeIntervalSince(embedded) * 1000)],
             ]
+            if let people {
+                reply["people_match"] = people.scene.isEmpty ? "identity" : "scene"
+                if !people.scene.isEmpty && vector == nil {
+                    reply["people_scene_unavailable"] = true
+                }
+            }
             if let warning { reply["warning"] = warning }
             return reply
+        case "people_snapshot":
+            let enabled = PeopleStore.enabled(directory)
+            let snapshot = try PeopleStore.snapshot(directory, allowed: peoplePathAllowed, sampleGroups: 0)
+            return ["ok": true, "available": PeopleStore.available(directory), "enabled": enabled,
+                    "phase": snapshot.phase, "done": snapshot.done, "total": snapshot.total,
+                    "errors": snapshot.errors, "message": snapshot.message,
+                    "groups": snapshot.groups.map { group -> [String: Any] in
+                        ["id": group.id, "name": group.name as Any? ?? NSNull(), "status": group.status,
+                         "count": group.count, "files": group.files, "review_after": group.reviewAfter,
+                         "thumbnails": group.thumbnails.map { $0.base64EncodedString() }]
+                    }]
+        case "people_faces":
+            let group = try peopleGroup(request, "group")
+            let offset = max(0, min(request["offset"] as? Int ?? 0, 1000000))
+            let faces = try PeopleStore.faces(directory, group: group, offset: offset, allowed: peoplePathAllowed)
+            return ["ok": true, "faces": faces.map { face -> [String: Any] in
+                ["id": face.id, "path": face.path, "time": face.time as Any? ?? NSNull(),
+                 "thumb": face.thumb.base64EncodedString(), "manual": face.manual]
+            }]
+        case "people_label":
+            let group = try peopleGroup(request, "group")
+            guard let status = request["status"] as? String, ["named", "ignored", "unknown"].contains(status) else {
+                throw CLIError("invalid People status")
+            }
+            let name = (request["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard status != "named" || (!name.isEmpty && name.count <= 128 &&
+                  !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })) else {
+                throw CLIError("enter a valid name (1–128 characters)")
+            }
+            try PeopleStore.label(directory, group: group, name: name, status: status)
+            return ["ok": true]
+        case "people_snooze":
+            try PeopleStore.snooze(directory, group: peopleGroup(request, "group"))
+            return ["ok": true]
+        case "people_move":
+            let group = try peopleGroup(request, "group")
+            guard let faces = request["faces"] as? [Int64], !faces.isEmpty, faces.count <= 60,
+                  try PeopleStore.canEdit(directory, group: group, faces: faces, allowed: peoplePathAllowed) else {
+                throw CLIError("select up to 60 current observations")
+            }
+            let target: Int64? = request["target"] == nil || request["target"] is NSNull ? nil : try peopleGroup(request, "target")
+            guard target != group else { throw CLIError("choose a different group") }
+            try PeopleStore.move(directory, from: group, faces: faces, to: target)
+            return ["ok": true]
+        case "people_merge":
+            let group = try peopleGroup(request, "group")
+            let target = try peopleGroup(request, "target")
+            guard group != target else { throw CLIError("choose a different group") }
+            try PeopleStore.merge(directory, from: group, into: target)
+            return ["ok": true]
+        case "people_enable":
+            guard let on = request["enabled"] as? Bool else { throw CLIError("missing consent setting") }
+            if on {
+                guard PeopleStore.available(directory), !roots.isEmpty else { throw CLIError("select folders and prepare People runtime first") }
+            }
+            try PeopleStore.setEnabled(on, directory: directory)
+            return ["ok": true]
+        case "people_clear":
+            try PeopleStore.clear(directory)
+            return ["ok": true]
         case "embed_ahead":
-            _ = vector(for: request["q"] as? String ?? "", code: request["code"] as? Bool ?? false)
+            let text = request["q"] as? String ?? ""
+            let code = request["code"] as? Bool ?? false
+            let semanticText = (code ? nil : PeopleQuery.parse(text, directory: directory))?.scene ?? text
+            if !semanticText.isEmpty { _ = vector(for: semanticText, code: code) }
             return ["ok": true]
         case "text":
             guard let segment = (request["segment"] as? NSNumber)?.int64Value else { throw CLIError("which segment?") }
@@ -225,6 +304,19 @@ final class SearchService: @unchecked Sendable {   // its state is guarded by `l
         default:
             throw CLIError("unknown op \(op)")
         }
+    }
+
+    private func peoplePathAllowed(_ path: String) -> Bool {
+        FolderSelection.isSearched(path, folders: roots, skipped: skipped)
+            && !types.contains((path as NSString).pathExtension.lowercased())
+    }
+
+    private func peopleGroup(_ request: [String: Any], _ key: String) throws -> Int64 {
+        guard let id = request[key] as? Int64,
+              try PeopleStore.canEdit(directory, group: id, allowed: peoplePathAllowed) else {
+            throw CLIError("People group is not current or is outside selected folders")
+        }
+        return id
     }
 
     private func write(_ fields: [String: Any]) {

@@ -61,6 +61,8 @@ struct Shell {
     panel_label: Mutex<&'static str>,
     search: SearchService,
     index: IndexService,
+    people_changing: AtomicBool,
+    people_transition: tokio::sync::Mutex<()>,
     model: ModelDownload,
     /// The model for the setup window and the tray: {"state": "checking|downloading|waiting|ready|failed", …}.
     model_state: Mutex<Value>,
@@ -257,12 +259,51 @@ fn folder_arguments(settings: &Settings, code_folders: &[String]) -> Vec<String>
 
 /// The panel's and the window's questions for `search-service`.
 #[tauri::command]
-async fn ask(shell: State<'_, Arc<Shell>>, request: Value) -> Result<Value, String> {
+async fn ask(window: tauri::WebviewWindow, shell: State<'_, Arc<Shell>>, request: Value) -> Result<Value, String> {
     let op = request.get("op").and_then(Value::as_str).unwrap_or_default();
+    if cfg!(windows) && (window.label() == WINDOW || (window.label() == "setup" && op == "people_snapshot"))
+        && ["people_snapshot", "people_faces", "people_label", "people_snooze", "people_move", "people_merge"].contains(&op) {
+        let _transition = shell.people_transition.lock().await;
+        shell.search.ask(folders_request(&shell)).await?;
+        return shell.search.ask(request).await;
+    }
     if !["search", "embed_ahead", "text", "render", "prewarm", "status", "summaries"].contains(&op) {
         return Err(format!("not a question the panel asks: {op}"));
     }
     shell.search.ask(request).await
+}
+
+/// Explicit user consent, never enabled by runtime installation. Stop the
+/// index helper on a background thread before changing or erasing People data.
+#[tauri::command]
+async fn people_consent(app: AppHandle, window: tauri::WebviewWindow, shell: State<'_, Arc<Shell>>,
+                        enabled: bool, erase: Option<bool>) -> Result<(), String> {
+    let erase = erase.unwrap_or(false);
+    if !cfg!(windows) || (window.label() != WINDOW && window.label() != "setup") || (enabled && erase) {
+        return Err("invalid People consent request".into());
+    }
+    if enabled && shell.folders().is_empty() {
+        return Err("Choose media folders before enabling People Search.".into());
+    }
+    let _transition = shell.people_transition.lock().await;
+    shell.people_changing.store(true, Ordering::SeqCst);
+    let result: Result<(), String> = async {
+        shell.search.ask(folders_request(&shell)).await?;
+        if !enabled {
+            shell.search.ask(json!({"op":"people_enable", "enabled":false})).await?;
+        }
+        let stopping = shell.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || stopping.index.stop()).await.map_err(|e| e.to_string())?;
+        if enabled {
+            shell.search.ask(json!({"op":"people_enable", "enabled":true})).await?;
+        } else if erase {
+            shell.search.ask(json!({"op":"people_clear"})).await?;
+        }
+        Ok(())
+    }.await;
+    shell.people_changing.store(false, Ordering::SeqCst);
+    run_index(&app);
+    result
 }
 
 /// What indexing these folders would take, one answer per folder (`digup estimate --json`): files by kind, the first
@@ -648,7 +689,7 @@ fn main() {
         )
         .setup(move |app| setup(app, options))
         .invoke_handler(tauri::generate_handler![
-            ask, estimate, setup_info, pick_folders, apply_setup_folders, finish_setup, open_path, open_code, reveal, hide_panel, panel_height,
+            ask, people_consent, estimate, setup_info, pick_folders, apply_setup_folders, finish_setup, open_path, open_code, reveal, hide_panel, panel_height,
             panel_area, settings_info, set_open_at_login, set_center_panel, set_processor_only, debug_query, debug_report, window_info,
             app_state, open_window, open_settings, choose_folders, index_now, quit_app, close_window, pause_indexing,
             remove_folder, set_skipped, set_skip_types, set_index_hours, code_setup_info, set_code_folders, choose_code_folders,
@@ -734,6 +775,8 @@ fn setup(app: &mut tauri::App, options: Options) -> Result<(), Box<dyn std::erro
         panel_label: Mutex::new(PANEL),
         search,
         index,
+        people_changing: AtomicBool::new(false),
+        people_transition: tokio::sync::Mutex::new(()),
         model,
         model_state: Mutex::new(json!({"state": "checking"})),
         watcher: Mutex::new(None),
@@ -899,8 +942,11 @@ fn watch_folders(app: &AppHandle) {
 /// indexing isn't paused or waiting for its hours.
 fn may_index(shell: &Shell) -> bool {
     // Removing the last folder still needs a helper to prune the index, even without a model.
+    let people_ready = cfg!(windows) && shell.options.index_folder().is_some_and(|index|
+        index.join("people-enabled").is_file() && index.join("people-runtime.json").is_file());
     (shell.prune.load(Ordering::SeqCst)
-        || ((!shell.folders().is_empty() || !shell.code_folders().is_empty()) && shell.model_ready()))
+        || ((!shell.folders().is_empty() || !shell.code_folders().is_empty()) && (shell.model_ready() || people_ready)))
+        && !shell.people_changing.load(Ordering::SeqCst)
         && !shell.measuring.load(Ordering::SeqCst) && !shell.quitting.load(Ordering::SeqCst) && {
             let status = shell.status.lock().unwrap();
             !status.paused && status.held_until.is_none()

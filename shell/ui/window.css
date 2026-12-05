@@ -665,3 +665,16 @@ svg { display: block; }
 .big .view.text { align-items: stretch; justify-content: stretch; overflow: auto; }
 .big .view.text > * { flex: 1; max-height: none; font-size: 14px; }
 .big .view .placeholder svg { width: 96px; height: 96px; opacity: 0.5; }
+
+/* People review stays inside the existing search home. */
+.center.home.with-people { justify-content: flex-start; }
+.people-panel { width: 100%; max-width: 760px; text-align: left; margin: 24px auto 16px; padding: 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.people-panel h2,.people-panel h3 { margin: 0 0 10px; }
+.people-panel p { max-width: none; margin: 8px 0; }
+.people-panel .button { margin: 0; padding: 7px 12px; }
+.people-panel input,.people-panel select { min-width: 0; max-width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: var(--surface); }
+.people-panel .people-thumb { width: 84px; height: 84px; object-fit: cover; border-radius: 8px; margin: 4px; }
+.people-panel button { cursor: pointer; }
+.people-panel button:disabled { opacity: .5; cursor: default; }
+.people-panel div { overflow-wrap: anywhere; }
+.people-caveat { padding: 10px 16px; color: var(--secondary); }

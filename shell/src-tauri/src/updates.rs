@@ -18,6 +18,9 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 const DAY: u64 = 24 * 60 * 60;
+// The fork must never check or install upstream DigUp releases. Re-enable only
+// after MindSearch has its own feed, installer identity and signing key.
+const FORK_UPDATES_ENABLED: bool = false;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Phase {
@@ -108,6 +111,7 @@ fn log(shell: &Shell, line: &str) {
 /// the last check. Not in dev runs or debug builds (they'd read the real feed), unless `--debug-update-check` asks for
 /// one check at once (then `--debug-update-install` takes what it finds without asking).
 pub fn start(app: &AppHandle) {
+    if !FORK_UPDATES_ENABLED { return; }
     let shell = app.state::<Arc<Shell>>().inner().clone();
     log(&shell, &format!("DigUp {} started", app.package_info().version));
     let debug = shell.options.debug_update_check;
@@ -136,6 +140,10 @@ pub fn start(app: &AppHandle) {
 /// Reads the feed. `asked`: the person chose Check for Updates…, and hears the answer (an update is then offered at
 /// once); a daily check stays quiet and lets an update wait.
 pub async fn check(app: &AppHandle, asked: bool) {
+    if !FORK_UPDATES_ENABLED {
+        if asked { tell(app, "MindSearch updates", "Automatic updates are disabled until MindSearch has its own signed update feed."); }
+        return;
+    }
     let shell = app.state::<Arc<Shell>>().inner().clone();
     {
         let mut phase = shell.updates.phase.lock().unwrap();

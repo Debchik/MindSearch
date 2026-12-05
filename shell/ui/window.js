@@ -95,7 +95,7 @@ function run() {
         const key = FILTER_OF_KIND[hit.kind];
         counts[key] = (counts[key] || 0) + 1;
       }
-      Object.assign(state, { counts, text, meaning: shown.meaning, hasResults: true, showWeaker: false,
+      Object.assign(state, { counts, text, meaning: shown.meaning, peopleMatch: shown.people_match, peopleSceneUnavailable: shown.people_scene_unavailable, hasResults: true, showWeaker: false,
                              ranked: shown.hits.slice(0, shown.strong), weaker: shown.hits.slice(shown.strong) });
       if (!rows().some((hit) => hit.path === state.selection)) state.selection = rows()[0]?.path ?? null;
       render();
@@ -193,6 +193,7 @@ function renderContent() {
   else if (!state.query.trim()) $content.append(home());
   else if (state.codePhase) $content.append(codeHintOrOff());
   else if (!state.hasResults) $content.append(centered(element("div", "spinner")));
+  else if (state.peopleSceneUnavailable) $content.append(centered(element("h3", "", "Scene search is not ready"), element("p", "", "Try the name alone while the semantic model becomes available.")));
   else if (!state.ranked.length && !state.weaker.length) $content.append(nothingFound());
   else if (isCode()) $content.append(codeList());
   else $content.append(grid());
@@ -200,6 +201,7 @@ function renderContent() {
 
 function grid() {
   const box = element("div");
+  if (state.peopleMatch === "scene") box.append(element("p", "people-caveat", "Person and scene co-occurrence, not proof the person performed the action."));
   box.append(cells(state.ranked, "grid"));
   if (state.weaker.length) {
     box.append(weakerToggle());
@@ -442,8 +444,9 @@ function home() {
              element("p", "", "Type what you remember in the search field above: what's in it, what it looks or sounds "
                      + "like, or words from it."),
              element("div", "try", "TRY"), examples, about());
-  box.onmousedown = (event) => { if (!event.target.closest("button")) event.preventDefault(); };
-  box.onclick = (event) => { if (!event.target.closest("button")) $query.focus(); };
+  if (/Windows/i.test(navigator.userAgent) && window.peoplePanel) { box.classList.add("with-people"); box.append(window.peoplePanel()); }
+  box.onmousedown = (event) => { if (!event.target.closest("button, .people-panel")) event.preventDefault(); };
+  box.onclick = (event) => { if (!event.target.closest("button, .people-panel")) $query.focus(); };
   return box;
 }
 

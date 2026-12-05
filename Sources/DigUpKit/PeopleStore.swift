@@ -66,7 +66,26 @@ public enum PeopleStore {
         JOIN people_scans s ON s.file=f.id AND s.mtime=f.mtime AND s.size=f.size
         """
 
-    public static func snapshot(_ directory: URL) throws -> PeopleSnapshot {
+    // Desktop IPC must not expose thumbnails or paths from folders that have
+    // just been removed, while the indexing helper is still pruning its index.
+    // The temp table lives only on this read connection; no shared schema change.
+    private static func prepareScope(_ db: Database, allowed: ((String) -> Bool)?) throws -> String {
+        guard let allowed else { return "" }
+        try db.execute("CREATE TEMP TABLE people_visible(id INTEGER PRIMARY KEY)")
+        var ids: [Int64] = []
+        try db.query("SELECT DISTINCT f.id,f.path FROM files f JOIN people_faces p ON p.file=f.id") {
+            if let path = $0.text(1), allowed(path) { ids.append($0.int(0)) }
+        }
+        for start in stride(from: 0, to: ids.count, by: 200) {
+            let batch = ids[start..<min(start+200, ids.count)]
+            let values = batch.map { _ in "(?)" }.joined(separator: ",")
+            try db.run("INSERT INTO people_visible VALUES " + values, batch.map { .int($0) })
+        }
+        return " JOIN people_visible visible ON visible.id=f.id "
+    }
+
+    public static func snapshot(_ directory: URL, allowed: ((String) -> Bool)? = nil,
+                                sampleGroups: Int = 24) throws -> PeopleSnapshot {
         var result = PeopleSnapshot()
         guard enabled(directory),
               FileManager.default.fileExists(atPath: directory.appendingPathComponent(IndexStore.mainFile).path)
@@ -79,13 +98,15 @@ public enum PeopleStore {
                 result.errors = Int($0.int(3)); result.message = $0.text(4) ?? ""
             }
         }
-        guard try hasTable(db, "people_groups") else { return result }
+        guard try hasTable(db, "people_groups"), try hasTable(db, "people_faces"),
+              try hasTable(db, "people_scans") else { return result }
+        let visible = try prepareScope(db, allowed: allowed)
         var records: [(Int64, String?, String, Int, Int, Double)] = []
         try db.query("""
             SELECT g.id,g.name,g.status,COUNT(*),COUNT(DISTINCT p.file),g.review_after
             FROM people_groups g JOIN people_faces p ON p.group_id=g.id
-            \(currentJoin)
-            GROUP BY g.id ORDER BY COUNT(*) DESC,g.id
+            \(currentJoin) \(visible)
+            GROUP BY g.id ORDER BY COUNT(DISTINCT p.file) DESC,COUNT(*) DESC,g.id
             """) {
             records.append(($0.int(0),$0.text(1),$0.text(2) ?? "unknown",
                             Int($0.int(3)),Int($0.int(4)),$0.double(5)))
@@ -94,10 +115,10 @@ public enum PeopleStore {
         // through the rest, so refreshing thousands of groups stays cheap.
         for (i, record) in records.enumerated() {
             var thumbs: [Data] = []
-            if i < 24 || (record.2 == "unknown" && record.5 <= Date().timeIntervalSince1970
+            if i < sampleGroups || (record.2 == "unknown" && record.5 <= Date().timeIntervalSince1970
                           && !result.groups.contains(where: { $0.status == "unknown" && !$0.thumbnails.isEmpty && $0.reviewAfter <= Date().timeIntervalSince1970 })) {
                 try db.query("""
-                    SELECT p.thumb FROM people_faces p \(currentJoin)
+                    SELECT p.thumb FROM people_faces p \(currentJoin) \(visible)
                     WHERE p.group_id=? ORDER BY p.quality DESC,p.id LIMIT 4
                     """, [.int(record.0)]) { if let data = $0.blob(0) { thumbs.append(data) } }
             }
@@ -107,11 +128,14 @@ public enum PeopleStore {
         return result
     }
 
-    public static func faces(_ directory: URL, group: Int64, offset: Int = 0) throws -> [PeopleFace] {
+    public static func faces(_ directory: URL, group: Int64, offset: Int = 0,
+                             allowed: ((String) -> Bool)? = nil) throws -> [PeopleFace] {
         let db = try open(directory)
+        guard try hasTable(db, "people_faces"), try hasTable(db, "people_scans") else { return [] }
+        let visible = try prepareScope(db, allowed: allowed)
         var rows: [PeopleFace] = []
         try db.query("""
-            SELECT p.id,f.path,p.time,p.thumb,p.manual FROM people_faces p \(currentJoin)
+            SELECT p.id,f.path,p.time,p.thumb,p.manual FROM people_faces p \(currentJoin) \(visible)
             WHERE p.group_id=? ORDER BY p.quality DESC,p.id LIMIT 60 OFFSET ?
             """, [.int(group), .int(Int64(max(0,offset)))]) {
             guard let thumb = $0.blob(3), let path = $0.text(1) else { return }
@@ -119,6 +143,37 @@ public enum PeopleStore {
                                   thumb: thumb, manual: $0.int(4) != 0))
         }
         return rows
+    }
+
+    /// Validate IPC identifiers against current, in-scope observations.
+    public static func canEdit(_ directory: URL, group: Int64, faces: [Int64]? = nil,
+                               allowed: (String) -> Bool) throws -> Bool {
+        guard enabled(directory), group > 0 else { return false }
+        let db = try open(directory)
+        guard try hasTable(db, "people_faces"), try hasTable(db, "people_scans") else { return false }
+        var matching = Set<Int64>()
+        try db.query("""
+            SELECT p.id,f.path FROM people_faces p \(currentJoin) WHERE p.group_id=?
+            """, [.int(group)]) {
+            if let path = $0.text(1), allowed(path) { matching.insert($0.int(0)) }
+        }
+        if let faces { return !faces.isEmpty && Set(faces).isSubset(of: matching) }
+        return !matching.isEmpty
+    }
+
+    /// Remove People data without removing the normal semantic index.
+    /// The caller must disable People and stop its indexing helper first.
+    public static func clear(_ directory: URL) throws {
+        try setEnabled(false, directory: directory)
+        guard FileManager.default.fileExists(atPath: directory.appendingPathComponent(IndexStore.mainFile).path) else { return }
+        let db = try open(directory)
+        try db.execute("PRAGMA secure_delete=ON")
+        try db.transaction {
+            for table in ["people_faces", "people_groups", "people_scans", "people_state"] {
+                if try hasTable(db, table) { try db.execute("DELETE FROM " + table) }
+            }
+        }
+        try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     }
 
     public static func label(_ directory: URL, group: Int64, name: String?, status: String) throws {
