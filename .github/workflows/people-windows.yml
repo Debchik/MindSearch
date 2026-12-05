@@ -1,0 +1,46 @@
+name: People Windows checks
+on:
+  pull_request:
+  push:
+    branches: [feature/people-windows]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  people-windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Python offline fixtures
+        shell: pwsh
+        run: |
+          py -3.12 -m pip install --only-binary=:all: -r scripts/people/requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          py -3.12 -m unittest discover -s scripts/people -p "test_*.py"
+      - name: Frontend syntax and existing tests
+        shell: pwsh
+        run: |
+          node --check shell/ui/people.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check shell/ui/window.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check shell/ui/setup.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test shell/tests/*.test.cjs
+      - uses: compnerd/gha-setup-swift@bbae8ce86bac5a3449f3992b3d88bc4ca25f2057
+        with:
+          swift-version: swift-6.4.0-release
+          swift-build: 6.4.0-RELEASE
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+      - name: Build Swift helper and test People store
+        shell: bash
+        run: |
+          bash scripts/fetch-vendor.sh
+          bash scripts/build-llama.sh
+          export PATH="$PWD/Vendor/llama/lib:$PWD/Vendor/pdfium/bin:$PATH"
+          swift build -c release --product digup
+          swift test --filter PeopleTests
+      - name: Check Windows shell
+        working-directory: shell/src-tauri
+        run: cargo check --locked
