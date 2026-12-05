@@ -8,6 +8,17 @@ import numpy as np
 import worker
 
 class WorkerTests(unittest.TestCase):
+    def test_scope_and_unicode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "Личные фото"
+            root.mkdir()
+            inside = root / "照片.jpg"
+            inside.touch()
+            other = Path(temp) / "Личные фото backup"
+            other.mkdir()
+            self.assertTrue(worker.in_scope(str(inside), [str(root)]))
+            self.assertFalse(worker.in_scope(str(other / "x.jpg"), [str(root)]))
+
     def test_group_and_incremental_stranger(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "index.sqlite"
