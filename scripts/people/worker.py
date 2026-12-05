@@ -154,8 +154,9 @@ class Models:
                 yield vec.astype("<f4").tobytes(), jpeg.tobytes(), float(face[-1])
 
 def in_scope(path, roots):
-    path = os.path.realpath(path)
+    path = os.path.normcase(os.path.realpath(path))
     for root in roots:
+        root = os.path.normcase(os.path.realpath(root))
         try:
             if os.path.commonpath((path, root)) == root:
                 return True
@@ -243,7 +244,8 @@ def run(args):
     if not enabled.is_file():
         return
     parent = os.getppid()
-    stop = lambda: should_stop(parent, enabled)
+    cancel = Path(args.cancel_file) if args.cancel_file else None
+    stop = lambda: should_stop(parent, enabled) or (cancel is not None and cancel.exists())
     cv2.setNumThreads(2)
     roots = [os.path.realpath(root) for root in args.roots]
     db = connect(directory / "index.sqlite")
@@ -313,5 +315,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--index", required=True)
     parser.add_argument("--models", required=True)
+    parser.add_argument("--cancel-file", help="Per-process cooperative cancellation marker")
     parser.add_argument("roots", nargs="*")
     sys.exit(run(parser.parse_args()) or 0)
