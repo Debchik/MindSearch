@@ -427,6 +427,9 @@ $("next").addEventListener("click", async () => {
       // Indexing starts now (once the model is in), while the rest of setup goes on.
       await invoke(codeMode ? "set_code_folders" : "apply_setup_folders",
                    { folders: selection.folders().map(native), skipped: selection.skips().map(native) });
+      if (firstTime && !codeMode && !$("people-opt-in").hidden && $("people-opt-in-check").checked) {
+        await invoke("people_consent", { enabled: true, erase: false });
+      }
     } catch (error) {
       $("summary").textContent = String(error);
       $("next").disabled = false;
@@ -679,6 +682,9 @@ function element(tag, className, text) {
 async function start() {
   info = await invoke(codeMode ? "code_setup_info" : "setup_info");
   firstTime = !info.setUp;
+  if (firstTime && !codeMode && /Windows/i.test(navigator.userAgent)) {
+    try { const people = await invoke("ask", { request: { op: "people_snapshot" } }); $("people-opt-in").hidden = !people.available; } catch (_) { /* normal setup remains available */ }
+  }
   if (firstTime && info.codeOffered?.length) PAGES = ["welcome", "folders", "code", "shortcut", "ready"];
   if (codeMode) {
     $("folders").querySelector("h2").textContent = "Which code should DigUp search?";
