@@ -1,7 +1,7 @@
 # Windows developer launcher. Never opens or migrates the production index.
 [CmdletBinding()]
 param([string]$Python = "", [string]$GitBash = "", [string]$MsysRoot = "C:\msys64",
-      [switch]$RuntimeOnly, [switch]$NoLaunch)
+      [switch]$RuntimeOnly, [switch]$NoLaunch, [switch]$CheckPythonOnly)
 $ErrorActionPreference = "Stop"
 if ($env:OS -ne "Windows_NT") { throw "Windows is required." }
 Set-Location (Split-Path $PSScriptRoot -Parent)
@@ -12,19 +12,40 @@ $models = Join-Path $dev "models"
 $settings = Join-Path $dev "people-windows-settings.json"
 $venv = Join-Path $dev "people-windows-venv"
 function Check-Exit($step) { if ($LASTEXITCODE -ne 0) { throw "$step failed (exit $LASTEXITCODE)" } }
-New-Item -ItemType Directory -Force $index,$models | Out-Null
 # Probe the actual interpreter, not just the presence of py.exe. The launcher
 # can retain a registered path to a Python installation that no longer exists.
 function Resolve-Python([string]$Executable, [string[]]$LauncherArgs = @()) {
     $ErrorActionPreference = "Continue"
+    $description = "$Executable $($LauncherArgs -join ' ')"
     try {
-        $probe = & $Executable @LauncherArgs -c 'import sys, platform, venv; assert (3,11) <= sys.version_info[:2] <= (3,12) and platform.machine().lower() in ("amd64","x86_64"); print(sys.executable)' 2>$null
-        if ($LASTEXITCODE -eq 0 -and $probe) {
-            $candidate = [string]($probe | Select-Object -Last 1)
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        # No embedded double quotes in the Python code: Windows PowerShell 5.1
+        # can strip them when passing a command line to a native executable.
+        # Let PowerShell validate the returned version/platform instead.
+        $probe = @(& $Executable @LauncherArgs -c 'import sys, sysconfig, venv; print(sys.executable); print(sys.version_info.major); print(sys.version_info.minor); print(sysconfig.get_platform())' 2>&1)
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -ne 0 -or $probe.Count -ne 4) {
+            Write-Host "Python probe failed: $description (exit $exitCode)"
+            $probe | ForEach-Object { Write-Host "  $_" }
+            return $null
         }
-    } catch { }
-    return $null
+        $candidate = ([string]$probe[0]).Trim()
+        $major = ([string]$probe[1]).Trim()
+        $minor = ([string]$probe[2]).Trim()
+        $platform = ([string]$probe[3]).Trim()
+        if ($major -ne "3" -or $minor -notin @("11","12") -or $platform -ne "win-amd64") {
+            Write-Host "Unsupported Python: $candidate (Python $major.$minor, $platform; expected Python 3.11/3.12 x64)"
+            return $null
+        }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            Write-Host "Python executable not found: $candidate"
+            return $null
+        }
+        return $candidate
+    } catch {
+        Write-Host "Python probe failed: $description"
+        Write-Host "  $($_.Exception.Message)"
+        return $null
+    }
 }
 
 $basePython = $null
@@ -61,6 +82,8 @@ if ($Python) {
     }
 }
 Write-Host "Using Python: $basePython"
+if ($CheckPythonOnly) { return }
+New-Item -ItemType Directory -Force $index,$models | Out-Null
 & $basePython -m venv $venv
 Check-Exit "Create venv"
 $runtime = Join-Path $venv "Scripts\python.exe"
