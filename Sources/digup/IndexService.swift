@@ -104,13 +104,13 @@ final class IndexService: @unchecked Sendable {
         Thread.detachNewThread { [self] in readCommands() }
         var newFiles = Set<Int64>(), newCode = Set<Int64>()
         var codeCounted = code == nil
-        #if os(macOS)
+        #if os(macOS) || os(Windows)
         var peopleNeeded = true
         #endif
         while true {
             if lock.withLock({ () -> Bool in defer { syncRequested = false }; return syncRequested }) {
                 sync(main, into: &newFiles)
-                #if os(macOS)
+                #if os(macOS) || os(Windows)
                 peopleNeeded = true
                 #endif
             }
@@ -123,7 +123,7 @@ final class IndexService: @unchecked Sendable {
                 }
             }
             if lock.withLock({ stopRequested }) { break }
-            #if os(macOS)
+            #if os(macOS) || os(Windows)
             // Face observations and groups are ready before the slower semantic
             // pass. This is independent of the EmbeddingGemma download.
             if peopleNeeded, PeopleStore.enabled(folder) {
