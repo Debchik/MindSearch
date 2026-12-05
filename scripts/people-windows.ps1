@@ -13,16 +13,60 @@ $settings = Join-Path $dev "people-windows-settings.json"
 $venv = Join-Path $dev "people-windows-venv"
 function Check-Exit($step) { if ($LASTEXITCODE -ne 0) { throw "$step failed (exit $LASTEXITCODE)" } }
 New-Item -ItemType Directory -Force $index,$models | Out-Null
-if ($Python) {
-    & $Python -c 'import sys; assert (3,11) <= sys.version_info[:2] <= (3,12)'
-    Check-Exit "Python version check"
-    & $Python -m venv $venv
-} else {
-    if (-not (Get-Command py -ErrorAction SilentlyContinue)) { throw "Install Python 3.12 from python.org (with the py launcher), or pass -Python <path>." }
-    & py -3.12 -m venv $venv
+# Probe the actual interpreter, not just the presence of py.exe. The launcher
+# can retain a registered path to a Python installation that no longer exists.
+function Resolve-Python([string]$Executable, [string[]]$LauncherArgs = @()) {
+    $ErrorActionPreference = "Continue"
+    try {
+        $probe = & $Executable @LauncherArgs -c 'import sys, platform, venv; assert (3,11) <= sys.version_info[:2] <= (3,12) and platform.machine().lower() in ("amd64","x86_64"); print(sys.executable)' 2>$null
+        if ($LASTEXITCODE -eq 0 -and $probe) {
+            $candidate = [string]($probe | Select-Object -Last 1)
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        }
+    } catch { }
+    return $null
 }
+
+$basePython = $null
+if ($Python) {
+    $basePython = Resolve-Python $Python
+    if (-not $basePython) { throw "The -Python interpreter is not usable. Supply an existing 64-bit Python 3.11 or 3.12 executable." }
+} else {
+    $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
+    if ($launcher) {
+        $basePython = Resolve-Python $launcher.Source @("-3.12")
+        if (-not $basePython) { $basePython = Resolve-Python $launcher.Source @("-3.11") }
+    }
+    if (-not $basePython) {
+        foreach ($command in @(Get-Command python.exe,python3.12.exe,python3.11.exe,python3.exe -All -ErrorAction SilentlyContinue)) {
+            if ($command.Source -like "*\Microsoft\WindowsApps\*") { continue }
+            $basePython = Resolve-Python $command.Source
+            if ($basePython) { break }
+        }
+    }
+    if (-not $basePython) {
+        foreach ($directory in @($env:LOCALAPPDATA, $env:ProgramFiles)) {
+            if (-not $directory) { continue }
+            foreach ($relative in @("Programs\Python\Python312\python.exe", "Programs\Python\Python311\python.exe", "Python312\python.exe", "Python311\python.exe")) {
+                $candidate = Join-Path $directory $relative
+                if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+                $basePython = Resolve-Python $candidate
+                if ($basePython) { break }
+            }
+            if ($basePython) { break }
+        }
+    }
+    if (-not $basePython) {
+        throw "No working x64 Python 3.11/3.12 found. The py launcher may point to a missing interpreter. Install Python 3.12 from python.org, or rerun with -Python <full path to python.exe>. Inspect registrations with py -0p and PATH with where.exe python."
+    }
+}
+Write-Host "Using Python: $basePython"
+& $basePython -m venv $venv
 Check-Exit "Create venv"
 $runtime = Join-Path $venv "Scripts\python.exe"
+if (-not (Resolve-Python $runtime)) {
+    throw "The project virtual environment is not usable. Delete only .dev\people-windows-venv and rerun the script."
+}
 & $runtime -m pip install --disable-pip-version-check --only-binary=:all: -r scripts/people/requirements.txt
 Check-Exit "Install People dependencies"
 & $runtime scripts/people/setup.py $index
