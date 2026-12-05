@@ -70,6 +70,23 @@ def stopped(*_):
 def should_stop(parent, enabled):
     return STOP or os.getppid() != parent or not enabled.is_file()
 
+def watch_parent(parent):
+    # On Windows getppid() stays unchanged even after the parent exits.
+    if os.name != "nt":
+        return lambda: os.getppid() == parent, lambda: None
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x00100000, False, parent)  # SYNCHRONIZE
+    return (lambda: bool(handle) and kernel.WaitForSingleObject(handle, 0) == 258,
+            lambda: kernel.CloseHandle(handle) if handle else None)
+
 def connect(path):
     db = sqlite3.connect(path, timeout=30)
     db.execute("PRAGMA foreign_keys=ON")
@@ -228,6 +245,10 @@ def assign(db, stop):
     # unassigned; the next pass will recover it.
     guard = " AND manual=0 AND group_id IS NULL"
     with db:
+        # Serialize the last stop check with clearing the People tables.
+        db.execute("BEGIN IMMEDIATE")
+        if stop():
+            raise InterruptedError()
         for group, face in updates:
             if db.execute("SELECT 1 FROM people_groups WHERE id=?", (group,)).fetchone():
                 db.execute("UPDATE people_faces SET group_id=? WHERE id=?" + guard, (group, face))
@@ -245,7 +266,9 @@ def run(args):
         return
     parent = os.getppid()
     cancel = Path(args.cancel_file) if args.cancel_file else None
-    stop = lambda: should_stop(parent, enabled) or (cancel is not None and cancel.exists())
+    parent_alive, close_parent = watch_parent(parent)
+    stop = lambda: (should_stop(parent, enabled) or not parent_alive()
+                    or (cancel is not None and cancel.exists()))
     cv2.setNumThreads(2)
     roots = [os.path.realpath(root) for root in args.roots]
     db = connect(directory / "index.sqlite")
@@ -284,6 +307,9 @@ def run(args):
                 errors += 1
                 observations = []
             with db:
+                db.execute("BEGIN IMMEDIATE")
+                if stop():
+                    raise InterruptedError()
                 # The source may have changed in the interim; do not commit a stale result.
                 now = db.execute("SELECT mtime,size FROM files WHERE id=?", (fid,)).fetchone()
                 if now == (mtime, size) and not stop():
@@ -307,6 +333,7 @@ def run(args):
         raise
     finally:
         db.close()
+        close_parent()
 
 if __name__ == "__main__":
     os.umask(0o077)
